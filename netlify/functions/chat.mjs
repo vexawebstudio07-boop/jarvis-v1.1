@@ -11,6 +11,129 @@ const SYSTEM_PROMPT =
   "Avoid raw markdown symbols like ** or ### so speech synthesis sounds natural. " +
   "Always reply in the same language the user used: English, Tamil (தமிழ்), or Tanglish.";
 
+const GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-flash-latest"];
+const GROQ_MODELS = ["openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b"];
+const NVIDIA_MODELS = [
+  "meta/llama-3.1-70b-instruct",
+  "nvidia/llama-3.1-nemotron-70b-instruct",
+  "meta/llama-3.1-8b-instruct",
+];
+
+function buildMessages(history, message, language) {
+  const langHint =
+    language === "ta-IN"
+      ? " User selected Tamil (ta-IN); respond naturally in Tamil unless they spoke English."
+      : "";
+  const messages = [{ role: "system", content: SYSTEM_PROMPT + langHint }];
+  for (const h of history) {
+    if (h && typeof h.text === "string" && h.text.trim()) {
+      messages.push({
+        role: h.role === "assistant" || h.role === "model" ? "assistant" : "user",
+        content: h.text.trim(),
+      });
+    }
+  }
+  messages.push({ role: "user", content: message });
+  return messages;
+}
+
+async function callGemini({ apiKey, message, history, language, model, signal }) {
+  const contents = history
+    .filter((h) => h && typeof h.text === "string" && h.text.trim())
+    .map((h) => ({
+      role: h.role === "assistant" || h.role === "model" ? "model" : "user",
+      parts: [{ text: h.text.trim() }],
+    }));
+  contents.push({ role: "user", parts: [{ text: message }] });
+
+  const langHint =
+    language === "ta-IN"
+      ? " User selected Tamil (ta-IN); respond naturally in Tamil unless they spoke English."
+      : "";
+
+  const payload = {
+    systemInstruction: { parts: [{ text: SYSTEM_PROMPT + langHint }] },
+    contents,
+    generationConfig: { maxOutputTokens: 1024 },
+  };
+
+  const modelsToTry = Array.from(new Set([model || GEMINI_MODELS[0], ...GEMINI_MODELS]));
+  let lastStatus = 502;
+
+  for (const modelName of modelsToTry) {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+      modelName
+    )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+
+    const upstream = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal,
+    });
+
+    if (upstream.ok) {
+      const data = await upstream.json();
+      const parts = data?.candidates?.[0]?.content?.parts || [];
+      const reply = parts.map((p) => p?.text || "").join("").trim();
+      if (!reply) return { ok: false, status: 502, error: "AI returned an empty response." };
+      return { ok: true, reply, provider: "gemini", model: modelName };
+    }
+
+    lastStatus = upstream.status;
+    if (lastStatus !== 404) break;
+  }
+
+  const error =
+    lastStatus === 400 || lastStatus === 401 || lastStatus === 403
+      ? "Invalid Gemini API key in Netlify environment variables."
+      : lastStatus === 429
+      ? "Gemini rate limit reached. Please wait a moment and try again."
+      : `Gemini API failed with status ${lastStatus}.`;
+  return { ok: false, status: lastStatus >= 500 ? 502 : lastStatus, error };
+}
+
+async function callOpenAICompat({ provider, endpoint, fallbackModels, apiKey, message, history, language, model, signal }) {
+  const messages = buildMessages(history, message, language);
+  const modelsToTry = Array.from(new Set([model || fallbackModels[0], ...fallbackModels]));
+  let lastStatus = 502;
+
+  for (const modelName of modelsToTry) {
+    const upstream = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model: modelName,
+        messages,
+        temperature: 0.6,
+        max_tokens: 1024,
+      }),
+      signal,
+    });
+
+    if (upstream.ok) {
+      const data = await upstream.json();
+      const reply = data?.choices?.[0]?.message?.content?.trim() || "";
+      if (!reply) return { ok: false, status: 502, error: `${provider} returned an empty response.` };
+      return { ok: true, reply, provider, model: modelName };
+    }
+
+    lastStatus = upstream.status;
+    if (lastStatus !== 404 && lastStatus !== 400) break;
+  }
+
+  const error =
+    lastStatus === 401 || lastStatus === 403
+      ? `Invalid ${provider.toUpperCase()} API key in Netlify environment variables.`
+      : lastStatus === 429
+      ? `${provider.toUpperCase()} rate limit reached. Please wait a moment and try again.`
+      : `${provider.toUpperCase()} API failed with status ${lastStatus}.`;
+  return { ok: false, status: lastStatus >= 500 ? 502 : lastStatus, error };
+}
+
 export default async (req) => {
   if (req.method === "OPTIONS") {
     return new Response(null, { status: 204, headers: CORS_HEADERS });
@@ -41,18 +164,19 @@ export default async (req) => {
   }
 
   const history = Array.isArray(body?.history) ? body.history.slice(-12) : [];
-  const requestedModel =
-    typeof body?.model === "string" && body.model.trim()
-      ? body.model.trim()
-      :"gemini-3.5-flash-lite";
+  const requestedProvider = typeof body?.provider === "string" ? body.provider.trim().toLowerCase() : "auto";
+  const requestedModel = typeof body?.model === "string" && body.model.trim() ? body.model.trim() : "";
   const language = typeof body?.language === "string" ? body.language : "auto";
 
   const geminiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!geminiKey) {
+  const groqKey = process.env.GROQ_API_KEY?.trim();
+  const nvidiaKey = process.env.NVIDIA_API_KEY?.trim();
+
+  if (!geminiKey && !groqKey && !nvidiaKey) {
     return new Response(
       JSON.stringify({
         error:
-          "AI backend is not configured. Add GEMINI_API_KEY in Netlify Site Settings -> Environment Variables.",
+          "AI backend is not configured. Add GEMINI_API_KEY, GROQ_API_KEY, or NVIDIA_API_KEY in Netlify Environment Variables.",
       }),
       { status: 503, headers: CORS_HEADERS }
     );
@@ -62,65 +186,88 @@ export default async (req) => {
   const timeout = setTimeout(() => controller.abort(), 18000);
 
   try {
-    const contents = history
-      .filter((h) => h && typeof h.text === "string" && h.text.trim())
-      .map((h) => ({
-        role: h.role === "assistant" || h.role === "model" ? "model" : "user",
-        parts: [{ text: h.text.trim() }],
-      }));
-    contents.push({ role: "user", parts: [{ text: message }] });
-
-    const langHint =
-      language === "ta-IN"
-        ? " User selected Tamil (ta-IN); respond naturally in Tamil unless they spoke English."
-        : "";
-
-    const payload = {
-      systemInstruction: { parts: [{ text: SYSTEM_PROMPT + langHint }] },
-      contents,
-      generationConfig: { temperature: 0.7, maxOutputTokens: 1024 },
-    };
-    if (/2\.5-flash/.test(requestedModel) && !/pro/.test(requestedModel)) {
-      payload.generationConfig.thinkingConfig = { thinkingBudget: 0 };
+    let result;
+    if (requestedProvider === "nvidia") {
+      if (!nvidiaKey) {
+        return new Response(
+          JSON.stringify({ error: "NVIDIA_API_KEY is not set in Netlify Environment Variables." }),
+          { status: 503, headers: CORS_HEADERS }
+        );
+      }
+      result = await callOpenAICompat({
+        provider: "nvidia",
+        endpoint: "https://integrate.api.nvidia.com/v1/chat/completions",
+        fallbackModels: NVIDIA_MODELS,
+        apiKey: nvidiaKey,
+        message,
+        history,
+        language,
+        model: requestedModel,
+        signal: controller.signal,
+      });
+    } else if (requestedProvider === "groq") {
+      if (!groqKey) {
+        return new Response(
+          JSON.stringify({ error: "GROQ_API_KEY is not set in Netlify Environment Variables." }),
+          { status: 503, headers: CORS_HEADERS }
+        );
+      }
+      result = await callOpenAICompat({
+        provider: "groq",
+        endpoint: "https://api.groq.com/openai/v1/chat/completions",
+        fallbackModels: GROQ_MODELS,
+        apiKey: groqKey,
+        message,
+        history,
+        language,
+        model: requestedModel,
+        signal: controller.signal,
+      });
+    } else if (requestedProvider === "gemini") {
+      if (!geminiKey) {
+        return new Response(
+          JSON.stringify({ error: "GEMINI_API_KEY is not set in Netlify Environment Variables." }),
+          { status: 503, headers: CORS_HEADERS }
+        );
+      }
+      result = await callGemini({ apiKey: geminiKey, message, history, language, model: requestedModel, signal: controller.signal });
+    } else if (geminiKey) {
+      result = await callGemini({ apiKey: geminiKey, message, history, language, model: requestedModel, signal: controller.signal });
+    } else if (groqKey) {
+      result = await callOpenAICompat({
+        provider: "groq",
+        endpoint: "https://api.groq.com/openai/v1/chat/completions",
+        fallbackModels: GROQ_MODELS,
+        apiKey: groqKey,
+        message,
+        history,
+        language,
+        model: requestedModel,
+        signal: controller.signal,
+      });
+    } else {
+      result = await callOpenAICompat({
+        provider: "nvidia",
+        endpoint: "https://integrate.api.nvidia.com/v1/chat/completions",
+        fallbackModels: NVIDIA_MODELS,
+        apiKey: nvidiaKey,
+        message,
+        history,
+        language,
+        model: requestedModel,
+        signal: controller.signal,
+      });
     }
 
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-      requestedModel
-    )}:generateContent?key=${encodeURIComponent(geminiKey)}`;
-
-    const upstream = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-      signal: controller.signal,
-    });
-
-    if (!upstream.ok) {
-      const status = upstream.status;
-      const msg =
-        status === 400 || status === 401 || status === 403
-          ? "Invalid Gemini API key in Netlify environment variables."
-          : status === 429
-          ? "Gemini rate limit reached. Please wait a moment and try again."
-          : `Gemini API failed with status ${status}.`;
-      return new Response(JSON.stringify({ error: msg }), {
-        status: status >= 500 ? 502 : status,
+    if (!result.ok) {
+      return new Response(JSON.stringify({ error: result.error }), {
+        status: result.status,
         headers: CORS_HEADERS,
       });
     }
 
-    const data = await upstream.json();
-    const parts = data?.candidates?.[0]?.content?.parts || [];
-    const reply = parts.map((p) => p?.text || "").join("").trim();
-    if (!reply) {
-      return new Response(
-        JSON.stringify({ error: "AI returned an empty response. Please try again." }),
-        { status: 502, headers: CORS_HEADERS }
-      );
-    }
-
     return new Response(
-      JSON.stringify({ reply, provider: "gemini", model: requestedModel }),
+      JSON.stringify({ reply: result.reply, provider: result.provider, model: result.model }),
       { status: 200, headers: CORS_HEADERS }
     );
   } catch (err) {

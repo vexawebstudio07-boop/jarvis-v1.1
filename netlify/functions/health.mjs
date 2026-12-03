@@ -11,6 +11,8 @@ export default async (req) => {
   }
 
   const hasGemini = Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim());
+  const hasGroq = Boolean(process.env.GROQ_API_KEY && process.env.GROQ_API_KEY.trim());
+  const hasNvidia = Boolean(process.env.NVIDIA_API_KEY && process.env.NVIDIA_API_KEY.trim());
   const hasElevenLabs = Boolean(
     process.env.ELEVENLABS_API_KEY &&
       process.env.ELEVENLABS_API_KEY.trim() &&
@@ -21,8 +23,9 @@ export default async (req) => {
   return new Response(
     JSON.stringify({
       ok: true,
-      aiConfigured: hasGemini,
-      provider: hasGemini ? "gemini" : null,
+      aiConfigured: hasGemini || hasGroq || hasNvidia,
+      provider: hasGemini ? "gemini" : hasGroq ? "groq" : hasNvidia ? "nvidia" : null,
+      providers: { gemini: hasGemini, groq: hasGroq, nvidia: hasNvidia },
       ttsConfigured: hasElevenLabs,
       ttsProvider: hasElevenLabs ? "elevenlabs" : "browser",
     }),
