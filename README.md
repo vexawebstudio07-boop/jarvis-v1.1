@@ -6,3 +6,4 @@
 - `ELEVENLABS_VOICE_ID` (optional, required only if `ELEVENLABS_API_KEY` is set)
 
 Never place secret keys in `index.html` or client-side code.
+v1.1
