@@ -44,7 +44,7 @@ export default async (req) => {
   const requestedModel =
     typeof body?.model === "string" && body.model.trim()
       ? body.model.trim()
-      : "gemini-2.5-flash";
+      :"gemini-3.5-flash-lite";
   const language = typeof body?.language === "string" ? body.language : "auto";
 
   const geminiKey = process.env.GEMINI_API_KEY?.trim();
